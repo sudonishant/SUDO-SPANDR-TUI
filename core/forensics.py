@@ -4,11 +4,13 @@ SUDO SPANDR TUI - SIH Problem Statement #26106
 """
 from __future__ import annotations
 
+import email.utils
 import ipaddress
 import re
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+from core.parser import strip_html
 
 
 TYPOSQUAT_TARGETS = [
@@ -28,68 +30,78 @@ def evaluate_authentication_matrix(headers: Dict[str, str], sender: str = "") ->
     """
     Evaluates SPF, DKIM, DMARC, and ARC authentication statuses from RFC headers.
     """
-    auth_results_str = headers.get("authentication-results", "") + " " + headers.get("arc-authentication-results", "")
-    received_spf_str = headers.get("received-spf", "")
+    auth_results_str = (headers.get("authentication-results", "") + " " + headers.get("arc-authentication-results", "")).lower()
+    received_spf_str = headers.get("received-spf", "").strip().lower()
     
-    # SPF Analysis
+    # SPF Analysis (prioritize failures over pass so forged pass headers cannot override fail)
     spf_status = "NONE"
     spf_reason = "No SPF header present"
-    if "spf=pass" in auth_results_str.lower() or received_spf_str.lower().startswith("pass"):
-        spf_status = "PASS"
-        spf_reason = "Sender IP authorized by domain SPF record"
-    elif "spf=fail" in auth_results_str.lower() or received_spf_str.lower().startswith("fail"):
+    if re.search(r"\bspf=fail\b", auth_results_str) or received_spf_str.startswith("fail"):
         spf_status = "FAIL"
         spf_reason = "Sender IP NOT permitted by domain SPF record"
-    elif "spf=softfail" in auth_results_str.lower() or received_spf_str.lower().startswith("softfail"):
+    elif re.search(r"\bspf=softfail\b", auth_results_str) or received_spf_str.startswith("softfail"):
         spf_status = "SOFTFAIL"
         spf_reason = "Domain SPF designates IP as questionable (~all)"
-    elif "spf=neutral" in auth_results_str.lower() or received_spf_str.lower().startswith("neutral"):
-        spf_status = "NEUTRAL"
-        spf_reason = "Domain SPF makes no assertions (?all)"
-    elif "spf=permerror" in auth_results_str.lower():
+    elif re.search(r"\bspf=permerror\b", auth_results_str) or received_spf_str.startswith("permerror"):
         spf_status = "PERMERROR"
         spf_reason = "SPF record syntax error or circular reference"
+    elif re.search(r"\bspf=neutral\b", auth_results_str) or received_spf_str.startswith("neutral"):
+        spf_status = "NEUTRAL"
+        spf_reason = "Domain SPF makes no assertions (?all)"
+    elif re.search(r"\bspf=pass\b", auth_results_str) or received_spf_str.startswith("pass"):
+        spf_status = "PASS"
+        spf_reason = "Sender IP authorized by domain SPF record"
 
-    # DKIM Analysis
+    # DKIM Analysis (prioritize failures over pass)
     dkim_status = "NONE"
     dkim_reason = "No DKIM signature validated"
-    if "dkim=pass" in auth_results_str.lower():
-        dkim_status = "PASS"
-        dkim_reason = "Cryptographic signature verified against sender DNS key"
-    elif "dkim=fail" in auth_results_str.lower():
+    if re.search(r"\bdkim=fail\b", auth_results_str):
         dkim_status = "FAIL"
         dkim_reason = "Cryptographic signature verification failed (forged or altered content)"
-    elif "dkim=neutral" in auth_results_str.lower():
+    elif re.search(r"\bdkim=permerror\b", auth_results_str) or re.search(r"\bdkim=temperror\b", auth_results_str):
+        dkim_status = "FAIL"
+        dkim_reason = "DKIM signature verification error"
+    elif re.search(r"\bdkim=neutral\b", auth_results_str):
         dkim_status = "NEUTRAL"
         dkim_reason = "DKIM signature present but not verifiable"
+    elif re.search(r"\bdkim=pass\b", auth_results_str):
+        dkim_status = "PASS"
+        dkim_reason = "Cryptographic signature verified against sender DNS key"
     elif headers.get("dkim-signature"):
         dkim_status = "UNVERIFIED"
         dkim_reason = "DKIM-Signature header present in message"
 
-    # DMARC Analysis
+    # DMARC Analysis (prioritize reject/fail over pass)
     dmarc_status = "NONE"
     dmarc_reason = "No DMARC evaluation found"
-    if "dmarc=pass" in auth_results_str.lower():
-        dmarc_status = "PASS"
-        dmarc_reason = "Message passes SPF/DKIM alignment policy"
-    elif "dmarc=fail" in auth_results_str.lower():
-        dmarc_status = "FAIL"
-        dmarc_reason = "Message violates domain DMARC alignment policy"
-    elif "dmarc=reject" in auth_results_str.lower():
+    if re.search(r"\bdmarc=reject\b", auth_results_str):
         dmarc_status = "REJECT"
         dmarc_reason = "Domain policy instructed receiving server to reject message"
+    elif re.search(r"\bdmarc=fail\b", auth_results_str):
+        dmarc_status = "FAIL"
+        dmarc_reason = "Message violates domain DMARC alignment policy"
+    elif re.search(r"\bdmarc=pass\b", auth_results_str):
+        dmarc_status = "PASS"
+        dmarc_reason = "Message passes SPF/DKIM alignment policy"
 
     # ARC Analysis
     arc_status = "NONE"
-    if headers.get("arc-seal") and "arc=pass" in auth_results_str.lower():
+    if headers.get("arc-seal") and re.search(r"\barc=pass\b", auth_results_str):
         arc_status = "PASS"
     elif headers.get("arc-seal"):
         arc_status = "PRESENT"
 
-    # Alignment Check
-    from_domain = sender.split("@")[-1].strip().lower() if "@" in sender else ""
-    return_path = headers.get("return-path", "").strip("<> ").lower()
-    return_domain = return_path.split("@")[-1] if "@" in return_path else ""
+    # Alignment Check (using RFC 5322 address parsing)
+    _, parsed_sender = email.utils.parseaddr(sender or "")
+    if not parsed_sender and "@" in (sender or ""):
+        parsed_sender = (sender or "").strip("<>\"' \t\r\n")
+    from_domain = parsed_sender.split("@")[-1].strip("<>\"' ").lower() if "@" in parsed_sender else ""
+
+    raw_ret = headers.get("return-path", "")
+    _, parsed_ret = email.utils.parseaddr(raw_ret or "")
+    if not parsed_ret and "@" in (raw_ret or ""):
+        parsed_ret = (raw_ret or "").strip("<>\"' \t\r\n")
+    return_domain = parsed_ret.split("@")[-1].strip("<>\"' ").lower() if "@" in parsed_ret else ""
     
     alignment = "ALIGNED" if from_domain and return_domain and from_domain == return_domain else "MISALIGNED"
     if not return_domain:
@@ -212,8 +224,11 @@ def extract_and_analyze_urls(text: str) -> List[Dict[str, Any]]:
             continue
         seen.add(clean)
 
-        parsed = urlparse(clean)
-        hostname = (parsed.hostname or "").lower()
+        try:
+            parsed = urlparse(clean)
+            hostname = (parsed.hostname or "").lower()
+        except ValueError:
+            continue
         tld = hostname.split(".")[-1] if "." in hostname else ""
         flags: List[str] = []
         risk_score = 0
@@ -255,12 +270,24 @@ def extract_and_analyze_urls(text: str) -> List[Dict[str, Any]]:
             flags.append("Credential or financial harvesting path marker")
             risk_score += 35
 
-        # Brand impersonation in domain
+        # Brand impersonation in domain (label-boundary aware)
         for brand in TYPOSQUAT_TARGETS:
-            if brand in hostname and not (hostname == f"{brand}.com" or hostname.endswith(f".{brand}.com") or hostname.endswith(f".{brand}.in") or hostname.endswith(f".{brand}.org")):
-                flags.append(f"Brand impersonation / typosquat cue ({brand})")
-                risk_score += 40
-                break
+            if "." in brand:
+                if hostname == brand or hostname.endswith(f".{brand}"):
+                    continue
+                dashed = brand.replace(".", "-")
+                if dashed in hostname:
+                    flags.append(f"Brand impersonation / typosquat cue ({brand})")
+                    risk_score += 40
+                    break
+            else:
+                official_suffixes = (".com", ".in", ".org", ".co.in", ".org.in", ".net")
+                if any(hostname == f"{brand}{sfx}" or hostname.endswith(f".{brand}{sfx}") for sfx in official_suffixes):
+                    continue
+                if re.search(rf"(^|[.-]){re.escape(brand)}($|[.-])", hostname):
+                    flags.append(f"Brand impersonation / typosquat cue ({brand})")
+                    risk_score += 40
+                    break
 
         risk_level = "CRITICAL" if risk_score >= 60 else "HIGH" if risk_score >= 35 else "SUSPICIOUS" if risk_score > 0 else "CLEAN"
 
@@ -290,11 +317,14 @@ def evaluate_forensic_threat_matrix(evidence: Dict[str, Any]) -> Dict[str, Any]:
     """
     subject = evidence.get("meta", {}).get("subject", "")
     body = evidence.get("body", "")
+    html_text = strip_html(evidence.get("html_body", "")) if evidence.get("html_body") else ""
     sender = evidence.get("meta", {}).get("from", "")
     headers = evidence.get("headers", {})
     attachments = evidence.get("attachments", [])
     
     full_text = f"{subject}\n{body}"
+    if html_text and html_text not in body:
+        full_text = f"{full_text}\n{html_text}"
     threat_signals: List[Dict[str, Any]] = []
     total_score = 0
 

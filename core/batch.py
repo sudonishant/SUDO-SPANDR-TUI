@@ -5,7 +5,6 @@ SUDO SPANDR TUI - SIH Problem Statement #26106
 from __future__ import annotations
 
 import csv
-import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -105,6 +104,13 @@ def scan_evidence_directory(
     }
 
 
+def _sanitize_csv_cell(val: Any) -> Any:
+    """Neutralizes CSV formula injection for string values starting with formula characters."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
 def export_batch_to_csv(batch_data: Dict[str, Any], output_csv_path: str | Path) -> str:
     """Exports batch triage results to a clean CSV report."""
     csv_p = Path(output_csv_path)
@@ -121,6 +127,7 @@ def export_batch_to_csv(batch_data: Dict[str, Any], output_csv_path: str | Path)
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for r in results:
-            writer.writerow(r)
+            safe_row = {k: _sanitize_csv_cell(v) for k, v in r.items()}
+            writer.writerow(safe_row)
             
     return str(csv_p.resolve())

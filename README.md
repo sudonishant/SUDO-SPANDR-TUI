@@ -25,7 +25,9 @@
 
 Tired of uploading confidential case evidence to online cloud analyzers? 
 
-**SUDO SPANDR TUI** is a lightweight, super-fast terminal tool that dissects raw `.eml` and `.msg` emails **100% offline** in under **50ms**. No cloud, no data leaks, pure forensic reverse-engineering.
+**SUDO SPANDR TUI** is a lightweight, super-fast terminal tool that dissects raw RFC 5322 `.eml` emails **100% offline** in under **50ms**. No cloud, no data leaks, pure forensic reverse-engineering.
+
+> **Optional Environment Variables:** See [`.env.example`](.env.example) for optional `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY` variables (only used when explicitly opted in; default mode is 100% offline/air-gapped).
 
 ---
 

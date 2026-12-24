@@ -2,7 +2,7 @@
 from pathlib import Path
 
 def get_chapter_7_html() -> str:
-    pwd = Path(".").resolve()
+    pwd = Path(__file__).resolve().parent.parent
     img_tui = (pwd / "report_assets/00_tui_terminal.svg").as_uri()
     img_main = (pwd / "report_assets/01_gui_main_autopsy.png").as_uri()
     img_headers = (pwd / "report_assets/02_gui_headers.png").as_uri()

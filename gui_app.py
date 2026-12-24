@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import html
 import os
-import re
 import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
@@ -35,7 +34,6 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSplitter,
     QStatusBar,
     QTableWidget,
     QTableWidgetItem,
@@ -53,7 +51,6 @@ from core.ai_engine import (
     check_local_llm_status,
     perform_offline_cognitive_nlp_analysis,
     query_local_llm,
-    request_online_llm_analysis,
 )
 from core.batch import export_batch_to_csv, scan_evidence_directory
 from core.bsa_cert import export_bsa_certificate, format_bsa_certificate_text, generate_bsa_certificate_data
@@ -61,12 +58,10 @@ from core.carver import (
     analyze_attachment_forensics,
     calculate_shannon_entropy,
     generate_hex_dump,
-    get_entropy_spectrum_bars,
 )
 from core.forensics import analyze_relay_hops, evaluate_forensic_threat_matrix
-from core.parser import parse_email_evidence
-from core.pdf_gen import export_bsa_pdf
-from core.rule_gen import export_threat_rules, generate_snort_rule, generate_stix_bundle, generate_yara_rule
+from core.parser import SAMPLE_RAW_EML, parse_email_evidence
+from core.rule_gen import export_threat_rules, generate_snort_rule, generate_yara_rule
 
 # Modern Tokyo Night & Ghidra Cyber Tactical QSS
 GHIDRA_QSS = """
@@ -208,41 +203,34 @@ QScrollArea {
 }
 """
 
-SAMPLE_RAW_EML = b"""From: "CEO" <urgent@lookalike-corp.in>
-To: <investigator@target.gov.in>
-Subject: URGENT: Action required immediately - Account Access Restricted
-Date: Mon, 31 Aug 2026 14:10:00 +0530
-Message-ID: <20260831141000.spoofed.0091@lookalike-corp.in>
-Return-Path: <bounce-handler@attacker-server.ru>
-Authentication-Results: mx.target.gov.in; spf=fail (domain does not designate 185.220.101.5); dkim=fail; dmarc=reject
-Received: from mail-relay.target.gov.in (mail-relay.target.gov.in [10.20.30.1]) by mx.target.gov.in with ESMTP; Mon, 31 Aug 2026 14:10:12 +0530
-Received: from attacker-relay.vps (attacker-relay.vps [194.165.16.2]) by mail-relay.target.gov.in with ESMTP; Mon, 31 Aug 2026 14:10:05 +0530
-Received: from tor-exit-node.cn (tor-exit-node.cn [185.220.101.5]) by attacker-relay.vps with SMTP; Mon, 31 Aug 2026 14:10:00 +0530
-Content-Type: multipart/mixed; boundary="====BOUNDARY_FORENSIC===="
 
---====BOUNDARY_FORENSIC====
-Content-Type: text/plain; charset="utf-8"
+class _LLMQueryWorker(QThread):
+    """Runs local LLM HTTP/CPU inference off the Qt UI thread."""
+    finished_text = pyqtSignal(str)
 
-URGENT NOTICE FROM EXECUTIVE CYBER SECURITY DIVISION:
-Your official corporate net-banking credentials have been flagged for unauthorized access from an unrecognized IP in Moscow.
-To avoid immediate permanent account suspension and legal penalty, you are required to verify your password and 2FA code immediately.
+    def __init__(self, prompt: str, endpoint: str, model: str, engine_type: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.prompt = prompt
+        self.endpoint = endpoint
+        self.model = model
+        self.engine_type = engine_type
 
-Please click the secure authorization link below within 24 hours:
-https://lookalike-corp.in/login/verify-credentials?user=admin
+    def run(self) -> None:
+        resp = query_local_llm(self.prompt, endpoint=self.endpoint, model=self.model, engine_type=self.engine_type)
+        self.finished_text.emit(resp)
 
-Failure to comply will result in an immediate freeze of all wire transfers and legal notice.
-Bank of Baroda Security Operations
 
---====BOUNDARY_FORENSIC====
-Content-Type: application/octet-stream; name="Invoice_Q3_Approved.pdf.exe"
-Content-Disposition: attachment; filename="Invoice_Q3_Approved.pdf.exe"
-Content-Transfer-Encoding: base64
+class _LLMPingWorker(QThread):
+    """Runs local LLM endpoint health check off the Qt UI thread."""
+    finished_status = pyqtSignal(dict)
 
-TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-AAAA2AAAAA4fug4AtAnNIbgBTM0hVGhpcyBwcm9ncmFtIGNhbm5vdCBiZSBydW4gaW4gRE9TIG1v
-ZGUuDQ0KJAAAAAAAAABQRQAATAEDAAAAAAAAAAAAAAAAAAAAAAAA
---====BOUNDARY_FORENSIC====--
-"""
+    def __init__(self, endpoint: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.endpoint = endpoint
+
+    def run(self) -> None:
+        st = check_local_llm_status(self.endpoint)
+        self.finished_status.emit(st)
 
 
 def create_stat_card(title: str, value: str, subvalue: str, border_color: str = "#3b4261", value_color: str = "#7dcfff") -> QFrame:
@@ -522,7 +510,7 @@ class GhidraForensicMainWindow(QMainWindow):
         self.progress_entropy = QProgressBar()
         self.progress_entropy.setMaximum(800)
         self.progress_entropy.setValue(782)
-        self.progress_entropy.setFormat("%v / 8.0 bits")
+        self.progress_entropy.setFormat("7.82 / 8.00 bits")
         self.progress_entropy.setStyleSheet("QProgressBar::chunk { background-color: #f7768e; }")
 
         entropy_bar_box.addWidget(entropy_lbl)
@@ -666,7 +654,7 @@ class GhidraForensicMainWindow(QMainWindow):
             self.status.showMessage(f"✔ Seized Evidence Ingested: {fname} │ SHA-256: {self.evidence.get('sha256')[:24]}...")
             
             # Greet in Copilot
-            self._append_copilot_message("SYSTEM", f"Evidence artifact <b>'{fname}'</b> loaded. Cryptographic hash locked. Ready for Local LLM forensic query.")
+            self._append_copilot_message("SYSTEM", f"Evidence artifact '{fname}' loaded. Cryptographic hash locked. Ready for Local LLM forensic query.")
         except Exception as e:
             QMessageBox.critical(self, "Forensic Parse Error", f"Failed to ingest evidence: {str(e)}")
 
@@ -677,6 +665,7 @@ class GhidraForensicMainWindow(QMainWindow):
         self.threat = evaluate_forensic_threat_matrix(self.evidence)
         self.hops = analyze_relay_hops(self.evidence.get("received_hops", []))
         self.ai_review = perform_offline_cognitive_nlp_analysis(self.evidence, self.threat)
+        self.case_id = f"CS-CASE-{datetime.now().strftime('%Y%m%d')}-{self.evidence.get('sha256', '0000')[:6].upper()}"
         self._refresh_all_views()
         self._append_copilot_message("SYSTEM", "Sample synthetic phishing evidence loaded. Ready for Local LLM inquiry.")
 
@@ -821,8 +810,10 @@ class GhidraForensicMainWindow(QMainWindow):
         for tag, desc in anomalies:
             h_box = QHBoxLayout()
             lbl_tag = QLabel(f" {tag} ")
+            lbl_tag.setTextFormat(Qt.TextFormat.PlainText)
             lbl_tag.setStyleSheet("background-color: #283457; color: #f7768e; font-weight: bold; border-radius: 4px; padding: 3px 6px;")
             lbl_desc = QLabel(desc)
+            lbl_desc.setTextFormat(Qt.TextFormat.PlainText)
             lbl_desc.setStyleSheet("color: #c0caf5; font-size: 11px;")
             lbl_desc.setWordWrap(True)
             h_box.addWidget(lbl_tag)
@@ -909,9 +900,10 @@ class GhidraForensicMainWindow(QMainWindow):
         for idx, u in enumerate(urls):
             url_str = u.get("url", "")
             domain = u.get("domain", "")
-            is_puny = u.get("is_punycode", False)
+            flags = u.get("flags", [])
+            is_puny = ("xn--" in domain.lower()) or any("punycode" in f.lower() for f in flags)
             risk = u.get("risk_level", "SUSPICIOUS")
-            findings = ", ".join(u.get("findings", ["Extracted link"]))
+            findings = ", ".join(flags) if flags else "No threat flags"
 
             it_url = QTableWidgetItem(url_str[:60])
             it_dom = QTableWidgetItem(domain)
@@ -1006,6 +998,7 @@ class GhidraForensicMainWindow(QMainWindow):
         # Update Entropy Speedometer
         ent_scaled = int(min(entropy, 8.0) * 100)
         self.progress_entropy.setValue(ent_scaled)
+        self.progress_entropy.setFormat(f"{entropy:.2f} / 8.00 bits")
         
         tag = "[MALWARE SHELLCODE PACKED]" if entropy >= 7.2 else "[STANDARD BYTE DENSITY]"
         self.lbl_entropy_value.setText(f"{entropy:.2f} / 8.00 bits {tag}")
@@ -1069,29 +1062,45 @@ class GhidraForensicMainWindow(QMainWindow):
     # LOCAL LLM COPILOT ACTIONS
     # ==========================================================================
     def action_ping_local_llm(self):
-        """Tests connection to local Ollama or OpenAI-compatible server."""
+        """Tests connection to local Ollama or OpenAI-compatible server asynchronously."""
         eng_choice = self.combo_engine.currentText()
         endpoint = "http://localhost:11434"
         if "8080" in eng_choice:
-            endpoint = "http://localhost:8080/v1"
+            endpoint = "http://localhost:8080"
         elif "Embedded" in eng_choice:
             self.lbl_llm_status.setText("● Status: Embedded CatBERT Neural Engine Active (Air-Gap Safe)")
             self.lbl_llm_status.setStyleSheet("color: #9ece6a; font-weight: bold; font-size: 11px; background: #1f2335; padding: 4px 8px;")
             QMessageBox.information(self, "Embedded Neural Engine", "Embedded Air-Gap Neural Engine active and verified!\n100% Offline & Non-Network Dependent.")
             return
 
-        st = check_local_llm_status(endpoint)
+        self.btn_ping_llm.setEnabled(False)
+        self.lbl_llm_status.setText("● Status: Checking local LLM endpoint...")
+        self._ping_worker = _LLMPingWorker(endpoint, parent=self)
+        self._ping_worker.finished_status.connect(lambda st: self._on_ping_finished(st, endpoint))
+        self._ping_worker.start()
+
+    def _on_ping_finished(self, st: Dict[str, Any], endpoint: str):
+        self.btn_ping_llm.setEnabled(True)
         if st["online"]:
             self.lbl_llm_status.setText(f"● Status: 🟢 {st['status_text']}")
             self.lbl_llm_status.setStyleSheet("color: #9ece6a; font-weight: bold; font-size: 11px; background: #1f2335; padding: 4px 8px;")
             QMessageBox.information(self, "Local LLM Connected", f"Successfully connected to Local LLM!\nEndpoint: {st['endpoint']}\nAvailable Models: {', '.join(st['models'][:5])}")
-            # Refresh models dropdown
             self.combo_model.clear()
             self.combo_model.addItems(st["models"])
         else:
             self.lbl_llm_status.setText("● Status: 🟡 Local Server Offline — Using Embedded Air-Gap Engine")
             self.lbl_llm_status.setStyleSheet("color: #e0af68; font-weight: bold; font-size: 11px; background: #1f2335; padding: 4px 8px;")
             QMessageBox.warning(self, "Local Server Offline", f"No running local LLM found on {endpoint}.\nAutomatically falling back to Embedded Air-Gap Neural Engine!\n\nTo use Ollama, run: 'ollama run llama3' in a terminal.")
+
+    def _dispatch_llm_query(self, prompt: str, endpoint: str, model_name: str, eng_type: str):
+        self.status.showMessage("Running Local LLM Forensic Reasoning...")
+        self._llm_worker = _LLMQueryWorker(prompt, endpoint, model_name, eng_type, parent=self)
+        self._llm_worker.finished_text.connect(self._on_llm_query_finished)
+        self._llm_worker.start()
+
+    def _on_llm_query_finished(self, resp: str):
+        self._append_copilot_message("LOCAL LLM COPILOT", resp)
+        self.status.showMessage("✔ Local LLM Response Received.")
 
     def action_run_quick_prompt(self, action_type: str):
         """Runs specialized forensic prompts through the local LLM."""
@@ -1107,10 +1116,8 @@ class GhidraForensicMainWindow(QMainWindow):
         )
 
         model_name = self.combo_model.currentText()
-        endpoint = "http://localhost:11434" if "11434" in self.combo_engine.currentText() else "http://localhost:8080/v1"
+        endpoint = "http://localhost:11434" if "11434" in self.combo_engine.currentText() else "http://localhost:8080"
         eng_type = "embedded" if "Embedded" in self.combo_engine.currentText() else "auto"
-
-        self.status.showMessage("Running Local LLM Forensic Reasoning...")
 
         if action_type == "autopsy":
             prompt = f"Conduct a comprehensive technical forensic autopsy for this seized email evidence:\n\n{context}"
@@ -1124,9 +1131,7 @@ class GhidraForensicMainWindow(QMainWindow):
         else:
             prompt = f"Analyze this email:\n{context}"
 
-        resp = query_local_llm(prompt, endpoint=endpoint, model=model_name, engine_type=eng_type)
-        self._append_copilot_message("LOCAL LLM COPILOT", resp)
-        self.status.showMessage("✔ Local LLM Response Received.")
+        self._dispatch_llm_query(prompt, endpoint, model_name, eng_type)
 
     def action_send_copilot_chat(self):
         """Sends user input query to the Local LLM."""
@@ -1149,16 +1154,17 @@ class GhidraForensicMainWindow(QMainWindow):
         )
 
         model_name = self.combo_model.currentText()
-        endpoint = "http://localhost:11434" if "11434" in self.combo_engine.currentText() else "http://localhost:8080/v1"
+        endpoint = "http://localhost:11434" if "11434" in self.combo_engine.currentText() else "http://localhost:8080"
         eng_type = "embedded" if "Embedded" in self.combo_engine.currentText() else "auto"
 
-        resp = query_local_llm(prompt, endpoint=endpoint, model=model_name, engine_type=eng_type)
-        self._append_copilot_message("LOCAL LLM COPILOT", resp)
+        self._dispatch_llm_query(prompt, endpoint, model_name, eng_type)
 
     def _append_copilot_message(self, sender: str, msg: str):
-        """Appends formatted message bubble to the chat feed."""
+        """Appends HTML-escaped message bubble to the chat feed."""
         color = "#7dcfff" if sender == "INVESTIGATOR" else "#9ece6a" if "LLM" in sender else "#e0af68"
-        formatted = f"<div style='margin-bottom:8px;'><b style='color:{color};'>[{sender}]:</b><br><span style='color:#c0caf5;'>{msg.replace(chr(10), '<br>')}</span></div><hr style='border:1px solid #24283b;'>"
+        safe_sender = html.escape(str(sender))
+        safe_msg = html.escape(str(msg)).replace("\n", "<br>")
+        formatted = f"<div style='margin-bottom:8px;'><b style='color:{color};'>[{safe_sender}]:</b><br><span style='color:#c0caf5;'>{safe_msg}</span></div><hr style='border:1px solid #24283b;'>"
         self.txt_copilot_chat.append(formatted)
         self.txt_copilot_chat.moveCursor(QTextCursor.MoveOperation.End)
 
@@ -1187,6 +1193,10 @@ class GhidraForensicMainWindow(QMainWindow):
         if dir_path:
             self.status.showMessage(f"Scanning directory: {dir_path}...")
             batch_data = scan_evidence_directory(dir_path)
+            if batch_data.get("error"):
+                QMessageBox.warning(self, "Batch Triage Error", str(batch_data["error"]))
+                self.status.showMessage(f"✖ Batch Triage Failed: {batch_data['error']}")
+                return
             stats = batch_data.get("stats", {})
             csv_path = Path("./forensic_exports/batch_triage.csv")
             export_batch_to_csv(batch_data, csv_path)
@@ -1250,9 +1260,9 @@ class GhidraForensicMainWindow(QMainWindow):
             self,
             "Threat Rules Exported",
             f"Enterprise Threat Hunting Rules generated:\n\n"
-            f"YARA Rule  : {res['yara_path']}\n"
-            f"Snort Rule : {res['snort_path']}\n"
-            f"STIX 2.1   : {res['stix_path']}"
+            f"YARA Rule  : {res['yara']}\n"
+            f"Snort Rule : {res['snort']}\n"
+            f"STIX 2.1   : {res['stix']}"
         )
         self.status.showMessage("✔ YARA & Snort Rules Saved to ./forensic_exports/")
 
@@ -1262,14 +1272,18 @@ class GhidraForensicMainWindow(QMainWindow):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         # Construct summary html
         meta = self.evidence.get("meta", {})
+        case_esc = html.escape(str(self.case_id))
+        sha_esc = html.escape(str(self.evidence.get('sha256', '')))
         from_esc = html.escape(str(meta.get('from', '')))
         ret_esc = html.escape(str(meta.get('return_path', '')))
+        score_esc = html.escape(str(self.threat.get('risk_score', 0)))
+        verdict_esc = html.escape(str(self.threat.get('verdict', '')))
         report_html = f"""
         <html><body style="font-family:sans-serif; background:#1a1b26; color:#c0caf5; padding:20px;">
         <h1 style="color:#7dcfff;">SUDO SPANDR FORENSIC AUTOPSY DOSSIER</h1>
-        <p><b>Case ID:</b> {self.case_id} │ <b>SHA-256:</b> {self.evidence.get('sha256')}</p>
+        <p><b>Case ID:</b> {case_esc} │ <b>SHA-256:</b> {sha_esc}</p>
         <p><b>From:</b> {from_esc} │ <b>Return-Path:</b> {ret_esc}</p>
-        <p><b>Threat Score:</b> {self.threat.get('risk_score')}/100 ({self.threat.get('verdict')})</p>
+        <p><b>Threat Score:</b> {score_esc}/100 ({verdict_esc})</p>
         </body></html>
         """
         out_path.write_text(report_html, encoding="utf-8")

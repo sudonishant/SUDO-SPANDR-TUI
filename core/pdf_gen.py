@@ -6,12 +6,23 @@ SUDO SPANDR TUI - AICTE SIH 2026 Problem Statement #26106
 from __future__ import annotations
 
 from pathlib import Path
+import unicodedata
 from typing import Any, Dict
 
 
+def _sanitize_pdf_text(text: str, max_len: int = 0) -> str:
+    """Normalizes Unicode text safely to WinAnsi/Latin-1 for Type1 PDF fonts."""
+    normalized = unicodedata.normalize("NFKD", str(text or ""))
+    latin1_safe = normalized.encode("latin-1", errors="replace").decode("latin-1")
+    latin1_safe = latin1_safe.replace("\r", " ").replace("\n", " ")
+    if max_len > 0 and len(latin1_safe) > max_len:
+        return latin1_safe[: max_len - 3] + "..."
+    return latin1_safe
+
+
 def _escape_pdf_text(text: str) -> str:
-    """Escapes parenthesis and backslashes for PDF string literals."""
-    return str(text or "").replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    """Sanitizes to Latin-1 and escapes parenthesis/backslashes for PDF string literals."""
+    return _sanitize_pdf_text(text).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
 def generate_bsa_pdf_bytes(cert_data: Dict[str, Any]) -> bytes:
@@ -23,23 +34,23 @@ def generate_bsa_pdf_bytes(cert_data: Dict[str, Any]) -> bytes:
     ev = cert_data.get("evidence_profile", {})
     rfc = cert_data.get("rfc_envelope", {})
     cert_id = cert_data.get("certificate_id", "BSA63-CERT-0000")
-    exam_time = case.get("examination_timestamp_utc", "")
-    case_id = case.get("case_id", "")
-    agency = case.get("agency", "")
-    officer = case.get("examining_officer", "")
-    hostname = sys_env.get("workstation_hostname", "")
-    os_name = sys_env.get("operating_system", "")
-    tool_name = sys_env.get("software_tool", "")
-    fname = ev.get("filename", "")
+    exam_time = _sanitize_pdf_text(case.get("examination_timestamp_utc", ""), 40)
+    case_id = _sanitize_pdf_text(case.get("case_id", ""), 48)
+    agency = _sanitize_pdf_text(case.get("agency", ""), 68)
+    officer = _sanitize_pdf_text(case.get("examining_officer", ""), 50)
+    hostname = _sanitize_pdf_text(sys_env.get("workstation_hostname", ""), 28)
+    os_name = _sanitize_pdf_text(sys_env.get("operating_system", ""), 32)
+    tool_name = _sanitize_pdf_text(sys_env.get("software_tool", ""), 68)
+    fname = _sanitize_pdf_text(ev.get("filename", ""), 55)
     size_b = ev.get("size_bytes", 0)
     size_kb = size_b / 1024.0
-    md5 = ev.get("md5_digest", "")
-    sha256 = ev.get("sha256_digest", "")
-    sha512 = ev.get("sha512_digest", "")
-    from_addr = str(rfc.get("from", ""))[:60]
-    to_addr = str(rfc.get("to", ""))[:60]
-    subject = str(rfc.get("subject", ""))[:60]
-    msg_id = str(rfc.get("message_id", ""))[:60]
+    md5 = _sanitize_pdf_text(ev.get("md5_digest", ""), 64)
+    sha256 = _sanitize_pdf_text(ev.get("sha256_digest", ""), 64)
+    sha512 = _sanitize_pdf_text(ev.get("sha512_digest", ""), 128)
+    from_addr = _sanitize_pdf_text(rfc.get("from", ""), 60)
+    to_addr = _sanitize_pdf_text(rfc.get("to", ""), 60)
+    subject = _sanitize_pdf_text(rfc.get("subject", ""), 60)
+    msg_id = _sanitize_pdf_text(rfc.get("message_id", ""), 60)
     hops = rfc.get("hop_count", 0)
     atts = rfc.get("attachments_count", 0)
 
@@ -94,7 +105,10 @@ def generate_bsa_pdf_bytes(cert_data: Dict[str, Any]) -> bytes:
     text_ops.append("0 -13 Td")
     text_ops.append(f"({_escape_pdf_text(f'SHA-256 Digest      : {sha256}')}) Tj")
     text_ops.append("0 -13 Td")
-    text_ops.append(f"({_escape_pdf_text(f'SHA-512 Digest      : {sha512[:64]}...')}) Tj")
+    text_ops.append(f"({_escape_pdf_text(f'SHA-512 Digest (1/2): {sha512[:64]}')}) Tj")
+    if len(sha512) > 64:
+        text_ops.append("0 -13 Td")
+        text_ops.append(f"({_escape_pdf_text(f'SHA-512 Digest (2/2): {sha512[64:128]}')}) Tj")
 
     # Section 3: RFC Envelope Telemetry
     text_ops.append("/F1 11 Tf")
@@ -137,7 +151,7 @@ def generate_bsa_pdf_bytes(cert_data: Dict[str, Any]) -> bytes:
     text_ops.append(f"({_escape_pdf_text(f'Timestamp & Cryptographic Seal: {exam_time}')}) Tj")
     text_ops.append("ET")
 
-    content_stream = "\n".join(text_ops).encode("latin-1")
+    content_stream = "\n".join(text_ops).encode("latin-1", errors="replace")
     stream_len = len(content_stream)
 
     # Assemble complete PDF structure

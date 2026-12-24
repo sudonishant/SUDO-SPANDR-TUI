@@ -1,5 +1,4 @@
 """Main Compilation Script: Assembles all chapters and generates publication-grade PDF."""
-import os
 import sys
 import weasyprint
 from pathlib import Path

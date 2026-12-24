@@ -5,12 +5,11 @@ SUDO SPANDR TUI - SIH Problem Statement #26106
 from __future__ import annotations
 
 import json
-import os
 import platform
 import socket
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 
 def generate_bsa_certificate_data(

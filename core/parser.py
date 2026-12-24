@@ -8,11 +8,12 @@ import email
 import email.policy
 import email.utils
 import hashlib
+import ipaddress
 import re
-from datetime import datetime, timezone
+from datetime import timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -54,9 +55,14 @@ def parse_received_header(received_str: str) -> Dict[str, Any]:
     """
     received_str = re.sub(r"\s+", " ", received_str).strip()
     
-    # Extract IP address
-    ip_match = re.search(r"\[([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|[0-9a-fA-F:]{3,39})\]", received_str)
-    ip_addr = ip_match.group(1) if ip_match else ""
+    # Extract IP address (validate candidates with ipaddress to avoid bracketed timestamps)
+    ip_addr = ""
+    for cand in re.findall(r"\[(?:IPv6:)?([^\[\]\s]+)\]", received_str, re.IGNORECASE):
+        try:
+            ip_addr = str(ipaddress.ip_address(cand))
+            break
+        except ValueError:
+            continue
     
     # Extract from
     from_match = re.search(r"\bfrom\s+([^\s;()]+)", received_str, re.IGNORECASE)
@@ -78,6 +84,8 @@ def parse_received_header(received_str: str) -> Dict[str, Any]:
         time_str = time_part
         try:
             timestamp_dt = email.utils.parsedate_to_datetime(time_part)
+            if timestamp_dt is not None and timestamp_dt.tzinfo is None:
+                timestamp_dt = timestamp_dt.replace(tzinfo=timezone.utc)
         except Exception:
             timestamp_dt = None
             
@@ -136,8 +144,10 @@ def parse_email_evidence(file_path_or_bytes: str | bytes | Path, filename: str =
         "reply_to": "",
     }
 
+    root_content_type = "message/rfc822"
     try:
         msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+        root_content_type = (msg.get_content_type() or "message/rfc822").lower()
         
         # Extract all headers preserving duplicates and case
         for k, v in msg.items():
@@ -223,6 +233,7 @@ def parse_email_evidence(file_path_or_bytes: str | bytes | Path, filename: str =
 
     return {
         "filename": target_filename,
+        "content_type": root_content_type,
         "size_bytes": size_bytes,
         "sha256": sha256,
         "sha512": sha512,
@@ -238,3 +249,40 @@ def parse_email_evidence(file_path_or_bytes: str | bytes | Path, filename: str =
         "parse_error": parse_error,
         "raw_bytes": raw_bytes,
     }
+
+
+SAMPLE_RAW_EML = b"""From: "CEO" <urgent@lookalike-corp.in>
+To: <investigator@target.gov.in>
+Subject: URGENT: Action required immediately - Account Access Restricted
+Date: Mon, 31 Aug 2026 14:10:00 +0530
+Message-ID: <20260831141000.spoofed.0091@lookalike-corp.in>
+Return-Path: <bounce-handler@attacker-server.ru>
+Authentication-Results: mx.target.gov.in; spf=fail (domain does not designate 185.220.101.5); dkim=fail; dmarc=reject
+Received: from mail-relay.target.gov.in (mail-relay.target.gov.in [10.20.30.1]) by mx.target.gov.in with ESMTP; Mon, 31 Aug 2026 14:10:12 +0530
+Received: from attacker-relay.vps (attacker-relay.vps [194.165.16.2]) by mail-relay.target.gov.in with ESMTP; Mon, 31 Aug 2026 14:10:05 +0530
+Received: from tor-exit-node.cn (tor-exit-node.cn [185.220.101.5]) by attacker-relay.vps with SMTP; Mon, 31 Aug 2026 14:10:00 +0530
+Content-Type: multipart/mixed; boundary="====BOUNDARY_FORENSIC===="
+
+--====BOUNDARY_FORENSIC====
+Content-Type: text/plain; charset="utf-8"
+
+URGENT NOTICE FROM EXECUTIVE CYBER SECURITY DIVISION:
+Your official corporate net-banking credentials have been flagged for unauthorized access from an unrecognized IP in Moscow.
+To avoid immediate permanent account suspension and legal penalty, you are required to verify your password and 2FA code immediately.
+
+Please click the secure authorization link below within 24 hours:
+https://lookalike-corp.in/login/verify-credentials?user=admin
+
+Failure to comply will result in an immediate freeze of all wire transfers and legal notice.
+Bank of Baroda Security Operations
+
+--====BOUNDARY_FORENSIC====
+Content-Type: application/octet-stream; name="Invoice_Q3_Approved.pdf.exe"
+Content-Disposition: attachment; filename="Invoice_Q3_Approved.pdf.exe"
+Content-Transfer-Encoding: base64
+
+TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAA2AAAAA4fug4AtAnNIbgBTM0hVGhpcyBwcm9ncmFtIGNhbm5vdCBiZSBydW4gaW4gRE9TIG1v
+ZGUuDQ0KJAAAAAAAAABQRQAATAEDAAAAAAAAAAAAAAAAAAAAAAAA
+--====BOUNDARY_FORENSIC====--
+"""

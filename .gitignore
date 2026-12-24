@@ -10,3 +10,5 @@ venv/
 !report_assets/*.png
 !docs/screenshots/*.png
 monograph.html
+SUDO_SPANDR_Comprehensive_Technical_Architecture_Report.pdf
+.pytest_cache/
